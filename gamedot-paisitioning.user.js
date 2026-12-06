@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         게임닷 원신 맵스 실시간 위치
 // @namespace    gamedot-map-paisitioning-compat
-// @version      0.4.4
+// @version      0.4.5
 // @description  Haytsir의 원신 파이지셔닝 앱 v1.2.2와 새 게임닷 티바트 지도를 연결합니다.
 // @match        https://gamedot.org/genshin/map/*
 // @run-at       document-start
@@ -22,6 +22,17 @@
   const page = unsafeWindow;
   const route = '/genshin/map/teyvat';
   const origin = [10204, 19139]; // GameDot Teyvat relativeY, relativeX
+  // Screenshot-derived initial correction: approx. 37px left / 24px up at
+  // 795 displayed pixels per 256 native map units. Applied in map coordinates,
+  // not CSS pixels, so it remains the same geographic shift at every zoom.
+  const positionOffset = { northSouth: -8, eastWest: -12 };
+
+  function toMapPosition(x, y) {
+    return [
+      origin[0] + (y + 5890) / 2 + positionOffset.northSouth,
+      origin[1] + (x - 2285) / 2 + positionOffset.eastWest,
+    ];
+  }
   let map, marker, arrow, view, panel, status, connect, stop, follow;
   let socket, session, position, renderedPosition;
   let lastUpdate = 0;
@@ -307,7 +318,7 @@
       Number.isFinite(x) && Number.isFinite(y) && !(x === 0 && y === 0);
     if (validPosition) {
       // Preserve fractional coordinates and every small movement; no distance threshold.
-      position = [origin[0] + (y + 5890) / 2, origin[1] + (x - 2285) / 2];
+      position = toMapPosition(x, y);
       lastUpdate = Date.now();
       signalState = '정상';
     } else {
