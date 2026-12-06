@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         게임닷 원신 맵스 실시간 위치
 // @namespace    gamedot-map-paisitioning-compat
-// @version      0.4.1
+// @version      0.4.2
 // @description  Haytsir의 원신 파이지셔닝 앱 v1.2.2와 새 게임닷 티바트 지도를 연결합니다.
 // @match        https://gamedot.org/genshin/map/*
 // @run-at       document-start
@@ -11,6 +11,8 @@
 // @noframes
 // @grant        unsafeWindow
 // @grant        GM_xmlhttpRequest
+// @grant        GM_getValue
+// @grant        GM_setValue
 // @connect      localhost
 // ==/UserScript==
 
@@ -30,6 +32,58 @@
   let mapContainer = null;
   let renderedHeading;
   let renderedCameraHeading;
+  let markerSvg = null;
+  const clamp = (v, lo, hi, fallback) => Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : fallback;
+  let preferences = { size: 64, opacity: 1, collapsed: false };
+  try {
+    const saved = GM_getValue('display-preferences-v1', {});
+    preferences = {
+      size: clamp(saved?.size, 24, 128, 64),
+      opacity: clamp(saved?.opacity, 0.1, 1, 1),
+      collapsed: saved?.collapsed === true,
+    };
+  } catch { /* Use defaults if storage is unavailable. */ }
+
+  function savePreferences() {
+    try { GM_setValue('display-preferences-v1', preferences); }
+    catch { show('표시 설정을 저장하지 못했습니다'); }
+  }
+
+  function applyMarkerAppearance() {
+    const element = marker?.getElement();
+    if (!element || !markerSvg) return;
+    const size = preferences.size;
+    element.style.width = `${size}px`;
+    element.style.height = `${size}px`;
+    element.style.marginLeft = `${-size / 2}px`;
+    element.style.marginTop = `${-size / 2}px`;
+    markerSvg.style.width = `${size}px`;
+    markerSvg.style.height = `${size}px`;
+    markerSvg.style.opacity = String(preferences.opacity);
+  }
+
+  // Only explicitly recognized channel-specific errors can spare other channels.
+  // Unrecognized or capture-wide errors retain the last reliable values.
+  function errorChannels(err) {
+    if (typeof err === 'string' && err) {
+      try { err = JSON.parse(err); } catch { return new Set(['all']); }
+    }
+    if (err == null || err === '') return new Set();
+    if (!err || typeof err !== 'object' || !Array.isArray(err.errorList)) return new Set(['all']);
+    if (!err.errorList.length) return err.errorCode ? new Set(['all']) : new Set();
+    const blocked = new Set();
+    for (const entry of err.errorList) {
+      if (entry?.code === 0 || /^0:\s*SUCCESS$/i.test(entry?.msg ?? entry)) continue;
+      const text = typeof entry === 'string' ? entry : entry?.msg;
+      if (typeof text !== 'string') { blocked.add('all'); continue; }
+      if (/获取角色朝向|角色小箭头|提取小箭头|캐릭터 방향|캐릭터 화살표|작은 화살표 특징/.test(text)) blocked.add('heading');
+      else if (/获取视角|시점 방향|시점 오차/.test(text)) blocked.add('camera');
+      else if (/神瞳|신의 눈|UID/.test(text)) blocked.add('auxiliary');
+      else if (/追踪失败，且没有历史信息/.test(text)) blocked.add('position');
+      else blocked.add('all');
+    }
+    return blocked;
+  }
 
   function show(message) {
     if (status && status.textContent !== message) status.textContent = message;
@@ -60,7 +114,7 @@
 
   function clearMarker() {
     marker?.remove();
-    marker = arrow = view = null;
+    marker = arrow = view = markerSvg = null;
     renderedPosition = null;
     renderedHeading = renderedCameraHeading = undefined;
   }
@@ -106,11 +160,17 @@
       marker = page.L.marker(position, {
         icon, interactive: false, keyboard: false, zIndexOffset: 1500,
       }).addTo(map);
-      arrow = marker.getElement().querySelector('[data-arrow]');
-      view = marker.getElement().querySelector('[data-view]');
+      const element = marker.getElement();
+      // Isolate SVG dimensions and transforms from the map site's global CSS.
+      const svgMarkup = element.innerHTML;
+      const shadow = element.attachShadow({ mode: 'open' });
+      element.innerHTML = '';
+      shadow.innerHTML = svgMarkup;
+      markerSvg = shadow.querySelector('svg');
+      arrow = shadow.querySelector('[data-arrow]');
+      view = shadow.querySelector('[data-view]');
+      applyMarkerAppearance();
     }
-    const svg = marker.getElement()?.querySelector('svg');
-    if (svg) svg.style.opacity = stale ? '0.5' : '1';
     // SVG attributes only need updating when a direction actually changes.
     if (heading !== renderedHeading) {
       arrow.setAttribute('visibility', heading === null ? 'hidden' : 'visible');
@@ -204,32 +264,24 @@
       show('티바트 지상 지도에서 추적할 수 있습니다');
       return;
     }
-    let trackingError = err;
-    if (typeof err === 'string' && err) {
-      try {
-        trackingError = JSON.parse(err);
-      } catch {
-        signalState = '오류 응답'; scheduleRender(); return;
-      }
+    const blocked = errorChannels(err);
+    const allBlocked = blocked.has('all');
+    // Direction-only samples and partial failures must not freeze valid headings.
+    if (m === 0 && !allBlocked) {
+      if (!blocked.has('heading') && Number.isFinite(a)) heading = ((-a % 360) + 360) % 360;
+      if (!blocked.has('camera') && Number.isFinite(r)) cameraHeading = ((-r % 360) + 360) % 360;
     }
-    if (m !== 0 || trackingError?.errorList?.length ||
-        !Number.isFinite(x) || !Number.isFinite(y) ||
-        (x === 0 && y === 0)) { signalState = '앱 위치 인식 실패'; scheduleRender(); return; }
-    // Apply the original v1.7.3 Teyvat conversion, then GameDot's new tile origin.
-    const latitude = origin[0] + (y + 5890) / 2;
-    const longitude = origin[1] + (x - 2285) / 2;
-    const moved = !position || position[0] !== latitude || position[1] !== longitude;
-    const nextHeading = Number.isFinite(a) ? -a : heading;
-    const nextCameraHeading = Number.isFinite(r) ? -r : cameraHeading;
-    const receivedAt = Date.now();
-    if (moved) {
-      position = [latitude, longitude];
+    const validPosition = m === 0 && !allBlocked && !blocked.has('position') &&
+      Number.isFinite(x) && Number.isFinite(y) && !(x === 0 && y === 0);
+    if (validPosition) {
+      // Preserve fractional coordinates and every small movement; no distance threshold.
+      position = [origin[0] + (y + 5890) / 2, origin[1] + (x - 2285) / 2];
+      lastUpdate = Date.now();
+      signalState = '정상';
+    } else {
+      signalState = '앱 위치 인식 대기';
     }
-    heading = nextHeading;
-    cameraHeading = nextCameraHeading;
-    lastUpdate = receivedAt;
-    signalState = '정상';
-    // Every valid sample refreshes the display; bursts share the next frame.
+    // Share one browser frame per burst while retaining the most recent measurements.
     scheduleRender();
   }
 
@@ -305,22 +357,66 @@
           border-radius: 12px; color: #f5f7fb; background: #172234;
           font: 13px/1.4 system-ui, sans-serif; box-shadow: 0 6px 24px #0004; }
         strong, label, output { display: block; margin-bottom: 8px; }
+        header { display:flex; align-items:center; justify-content:space-between; gap:8px; }
+        header strong { margin:0; }
+        header button { margin:0; }
+        [hidden] { display:none !important; }
+        #body { margin-top:10px; }
+        input[type=range] { width:100%; margin:4px 0 0; }
+        section.compact { width:160px; }
+        .setting { font-size:12px; }
         button { margin: 0 3px 8px 0; padding: 5px 7px; cursor: pointer; }
         button:disabled { cursor: default; }
         output { margin: 0; overflow-wrap: anywhere; }
       </style>
       <section hidden aria-label="원신 위치 추적">
-        <strong>원신 위치 추적</strong>
+        <header><strong>원신 위치 추적</strong><button id="toggle" type="button" aria-expanded="true" aria-controls="body">접기</button></header>
+        <div id="body">
         <button id="connect" type="button">앱 실행 · 연결</button>
         <button id="stop" type="button" disabled>연결 해제</button>
         <label><input type="checkbox" checked> 캐릭터 따라가기</label>
+        <label class="setting">화살표 크기 <span id="size-value"></span>
+          <input id="size" type="range" min="24" max="128" step="1" aria-label="화살표 크기"></label>
+        <label class="setting">화살표 불투명도 <span id="opacity-value"></span>
+          <input id="opacity" type="range" min="10" max="100" step="1" aria-label="화살표 불투명도"></label>
         <output aria-live="polite">연결 대기</output>
+        </div>
       </section>`;
     panel = root.querySelector('section');
     status = root.querySelector('output');
     connect = root.querySelector('#connect');
     stop = root.querySelector('#stop');
-    follow = root.querySelector('input');
+    follow = root.querySelector('input[type=checkbox]');
+    const sizeControl = root.querySelector('#size');
+    const opacityControl = root.querySelector('#opacity');
+    const toggle = root.querySelector('#toggle');
+    const body = root.querySelector('#body');
+    const refreshSettings = () => {
+      sizeControl.value = String(preferences.size);
+      opacityControl.value = String(Math.round(preferences.opacity * 100));
+      root.querySelector('#size-value').textContent = `${preferences.size}px`;
+      root.querySelector('#opacity-value').textContent = `${Math.round(preferences.opacity * 100)}%`;
+      body.hidden = preferences.collapsed;
+      panel.classList.toggle('compact', preferences.collapsed);
+      toggle.textContent = preferences.collapsed ? '펼치기' : '접기';
+      toggle.setAttribute('aria-expanded', String(!preferences.collapsed));
+      applyMarkerAppearance();
+    };
+    sizeControl.addEventListener('input', () => {
+      preferences.size = clamp(Number(sizeControl.value), 24, 128, 64);
+      refreshSettings();
+    });
+    opacityControl.addEventListener('input', () => {
+      preferences.opacity = clamp(Number(opacityControl.value) / 100, 0.1, 1, 1);
+      refreshSettings();
+    });
+    sizeControl.addEventListener('change', savePreferences);
+    opacityControl.addEventListener('change', savePreferences);
+    toggle.addEventListener('click', () => {
+      preferences.collapsed = !preferences.collapsed;
+      refreshSettings(); savePreferences();
+    });
+    refreshSettings();
     connect.addEventListener('click', () => start(true));
     stop.addEventListener('click', () => disconnect());
     follow.addEventListener('change', () => {
