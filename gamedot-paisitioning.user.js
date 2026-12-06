@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         게임닷 원신 맵스 실시간 위치
 // @namespace    gamedot-map-paisitioning-compat
-// @version      0.4.3
+// @version      0.4.4
 // @description  Haytsir의 원신 파이지셔닝 앱 v1.2.2와 새 게임닷 티바트 지도를 연결합니다.
 // @match        https://gamedot.org/genshin/map/*
 // @run-at       document-start
@@ -26,6 +26,7 @@
   let socket, session, position, renderedPosition;
   let lastUpdate = 0;
   let signalState = '정상';
+  let configRequested = false, configSubmitted = false;
   let frame = null;
   let heading = null;
   let cameraHeading = null;
@@ -235,6 +236,7 @@
 
   function disconnect(message = '연결 종료') {
     session = null;
+    configRequested = configSubmitted = false;
     if (frame !== null) {
       cancelAnimationFrame(frame);
       frame = null;
@@ -250,11 +252,35 @@
     show(message);
   }
 
+  // The app exposes getConfig/setConfig/config in its WebSocket protocol.
+  // Tune only a verified complete response, preserving capture mode and updater choices.
+  function tuneCaptureConfig(config) {
+    if (!configRequested || configSubmitted || socket?.readyState !== WebSocket.OPEN ||
+        !config || typeof config !== 'object' || Array.isArray(config) ||
+        !['auto_app_update', 'auto_lib_update', 'use_bit_blt_capture_mode'].every(k => typeof config[k] === 'boolean') ||
+        !['capture_interval', 'capture_delay_on_error'].every(k =>
+          Number.isSafeInteger(config[k]) && config[k] >= 0 && config[k] <= 60000)) return;
+    configSubmitted = true;
+    const next = {
+      ...config,
+      capture_interval: Math.min(config.capture_interval, 100),
+      capture_delay_on_error: Math.min(config.capture_delay_on_error, 150),
+    };
+    if (next.capture_interval === config.capture_interval &&
+        next.capture_delay_on_error === config.capture_delay_on_error) return;
+    socket.send(JSON.stringify({ event: 'setConfig', data: next }));
+    // No repeated init/uninit, polling captures, or concurrent image-recognition requests.
+  }
+
   function handleMessage(event) {
     let message;
     try {
       message = JSON.parse(event.data);
     } catch {
+      return;
+    }
+    if (message?.event === 'config') {
+      tuneCaptureConfig(message.data);
       return;
     }
     if (message?.event === 'init' || message?.event === 'doneInit') {
@@ -329,6 +355,9 @@
       connection.addEventListener('open', () => {
         clearTimeout(timeout);
         if (socket !== connection) return;
+        configRequested = true;
+        configSubmitted = false;
+        connection.send(JSON.stringify({ event: 'getConfig', data: null }));
         connection.send(JSON.stringify({ event: 'init', data: null }));
         show('연결됨 · 추적 초기화 중');
       });
@@ -376,7 +405,7 @@
         output { margin: 0; overflow-wrap: anywhere; }
       </style>
       <section hidden aria-label="원신 위치 추적">
-        <header><strong>원신 위치 추적</strong><button id="toggle" type="button" aria-expanded="true" aria-controls="body" aria-label="설정 접기">∧</button></header>
+        <header><strong>원신 위치 추적</strong><button id="toggle" type="button" aria-expanded="true" aria-controls="body" aria-label="설정 접기">∨</button></header>
         <div id="body">
         <button id="connect" type="button">앱 실행 · 연결</button>
         <button id="stop" type="button" disabled>연결 해제</button>
@@ -404,7 +433,7 @@
       root.querySelector('#opacity-value').textContent = `${Math.round(preferences.opacity * 100)}%`;
       body.hidden = preferences.collapsed;
       panel.classList.toggle('compact', preferences.collapsed);
-      toggle.textContent = preferences.collapsed ? '∨' : '∧';
+      toggle.textContent = preferences.collapsed ? '∧' : '∨';
       toggle.setAttribute('aria-label', preferences.collapsed ? '설정 펼치기' : '설정 접기');
       toggle.title = preferences.collapsed ? '펼치기' : '접기';
       toggle.setAttribute('aria-expanded', String(!preferences.collapsed));
