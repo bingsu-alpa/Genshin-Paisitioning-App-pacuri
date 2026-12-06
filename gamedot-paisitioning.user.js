@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         게임닷 원신 맵스 실시간 위치
 // @namespace    gamedot-map-paisitioning-compat
-// @version      0.4.2
+// @version      0.4.3
 // @description  Haytsir의 원신 파이지셔닝 앱 v1.2.2와 새 게임닷 티바트 지도를 연결합니다.
 // @match        https://gamedot.org/genshin/map/*
 // @run-at       document-start
@@ -33,6 +33,7 @@
   let renderedHeading;
   let renderedCameraHeading;
   let markerSvg = null;
+  let markerSymbol = null;
   const clamp = (v, lo, hi, fallback) => Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : fallback;
   let preferences = { size: 64, opacity: 1, collapsed: false };
   try {
@@ -52,13 +53,15 @@
   function applyMarkerAppearance() {
     const element = marker?.getElement();
     if (!element || !markerSvg) return;
-    const size = preferences.size;
-    element.style.width = `${size}px`;
-    element.style.height = `${size}px`;
-    element.style.marginLeft = `${-size / 2}px`;
-    element.style.marginTop = `${-size / 2}px`;
-    markerSvg.style.width = `${size}px`;
-    markerSvg.style.height = `${size}px`;
+    // Keep the camera cone in a fixed 64px canvas. Scale only the character symbol.
+    element.style.width = '64px';
+    element.style.height = '64px';
+    element.style.marginLeft = '-32px';
+    element.style.marginTop = '-32px';
+    markerSvg.style.width = '64px';
+    markerSvg.style.height = '64px';
+    markerSymbol?.setAttribute('transform',
+      `translate(32 32) scale(${preferences.size / 64}) translate(-32 -32)`);
     markerSvg.style.opacity = String(preferences.opacity);
   }
 
@@ -114,7 +117,7 @@
 
   function clearMarker() {
     marker?.remove();
-    marker = arrow = view = markerSvg = null;
+    marker = arrow = view = markerSvg = markerSymbol = null;
     renderedPosition = null;
     renderedHeading = renderedCameraHeading = undefined;
   }
@@ -152,9 +155,11 @@
           style="overflow:visible;filter:drop-shadow(0 1px 3px #071e30);pointer-events:none">
           <path data-view d="M32 32 16 8 Q32 -1 48 8Z"
             fill="#83efff" fill-opacity=".38" stroke="#d4faff" stroke-width="1"/>
+          <g data-symbol>
           <path data-arrow d="M32 16 44 44 32 38 20 44Z" stroke="#fff" stroke-width="2.5"
             stroke-linejoin="round" fill="#00b8e4"/>
           <circle data-no-heading cx="32" cy="32" r="7" fill="#00b8e4" stroke="#fff" stroke-width="2.5"/>
+          </g>
         </svg>`,
       });
       marker = page.L.marker(position, {
@@ -167,6 +172,7 @@
       element.innerHTML = '';
       shadow.innerHTML = svgMarkup;
       markerSvg = shadow.querySelector('svg');
+      markerSymbol = shadow.querySelector('[data-symbol]');
       arrow = shadow.querySelector('[data-arrow]');
       view = shadow.querySelector('[data-view]');
       applyMarkerAppearance();
@@ -370,7 +376,7 @@
         output { margin: 0; overflow-wrap: anywhere; }
       </style>
       <section hidden aria-label="원신 위치 추적">
-        <header><strong>원신 위치 추적</strong><button id="toggle" type="button" aria-expanded="true" aria-controls="body">접기</button></header>
+        <header><strong>원신 위치 추적</strong><button id="toggle" type="button" aria-expanded="true" aria-controls="body" aria-label="설정 접기">∧</button></header>
         <div id="body">
         <button id="connect" type="button">앱 실행 · 연결</button>
         <button id="stop" type="button" disabled>연결 해제</button>
@@ -398,7 +404,9 @@
       root.querySelector('#opacity-value').textContent = `${Math.round(preferences.opacity * 100)}%`;
       body.hidden = preferences.collapsed;
       panel.classList.toggle('compact', preferences.collapsed);
-      toggle.textContent = preferences.collapsed ? '펼치기' : '접기';
+      toggle.textContent = preferences.collapsed ? '∨' : '∧';
+      toggle.setAttribute('aria-label', preferences.collapsed ? '설정 펼치기' : '설정 접기');
+      toggle.title = preferences.collapsed ? '펼치기' : '접기';
       toggle.setAttribute('aria-expanded', String(!preferences.collapsed));
       applyMarkerAppearance();
     };
