@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         게임닷 원신 맵스 실시간 위치
 // @namespace    gamedot-map-paisitioning-compat
-// @version      0.4.5
-// @description  Haytsir의 원신 파이지셔닝 앱 v1.2.2와 새 게임닷 티바트 지도를 연결합니다.
+// @version      0.5.0
+// @description  티바트와 6개 이공간 맵의 실시간 위치를 표시합니다. 맵별 좌표 보정과 진단을 지원합니다.
 // @match        https://gamedot.org/genshin/map/*
 // @run-at       document-start
 // @homepageURL  https://github.com/bingsu-alpa/Genshin-Paisitioning-App-pacuri
@@ -20,18 +20,131 @@
   'use strict';
 
   const page = unsafeWindow;
-  const route = '/genshin/map/teyvat';
-  const origin = [10204, 19139]; // GameDot Teyvat relativeY, relativeX
-  // Screenshot-derived initial correction: approx. 37px left / 24px up at
-  // 795 displayed pixels per 256 native map units. Applied in map coordinates,
-  // not CSS pixels, so it remains the same geographic shift at every zoom.
-  const positionOffset = { northSouth: -8, eastWest: -12 };
+  // GameDot metadata verified from each page's loader data.
+  // These are GameDot IDs, NOT cvAutoTrack's m IDs. Never equate the two.
+  const profiles = Object.freeze({
+    'teyvat': { name: '티바트 대륙', id: 21, size: 27600, originX: 19139, originY: 10204 },
+    'enkanomiya': { name: '연하궁', id: 22, size: 8192, originX: 4850, originY: 2800, referenceSize: 2400, calibration: { scale: 0.5, offsetX: 3658, offsetY: 3182 } },
+    'underground-mines': { name: '층암거연', id: 23, size: 8192, originX: 4850, originY: 2800, referenceSize: 1700, calibration: { scale: 0.5, offsetX: 3476.5, offsetY: 3187 } },
+    'last-months-ocean': { name: '지난날의 바다', id: 24, size: 8192, originX: 4850, originY: 2800 },
+    'ancient-sacred-mountain': { name: '태고의 신성한 산', id: 25, size: 8192, originX: 4416, originY: 3636 },
+    'temple-of-space': { name: '공간의 신전', id: 26, size: 10240, originX: 4416, originY: 3636 },
+    'frost-moon': { name: '서리달', id: 27, size: 12800, originX: 4838, originY: 6467 },
+  });
+  function routeCode() {
+    const match = location.pathname.match(/^\/genshin\/map\/([^/]+)\/?$/);
+    return match && Object.hasOwn(profiles, match[1]) ? match[1] : null;
+  }
+  function preset(profile, mode) {
+    if (mode === 'native') return { mode, scale: 1, offsetX: 0, offsetY: 0 };
+    // Optional reference-image trial: the document's image may differ from GameDot's crop.
+    if (mode === 'reference' && profile.referenceSize) {
+      return { mode, scale: profile.size / profile.referenceSize, offsetX: 0, offsetY: 0 };
+    }
+    // Preserve the verified 0.4.5 Teyvat transform, including the northwest correction.
+    if (profile.id === 21) return {
+      mode: 'relative', scale: 0.5,
+      offsetX: profile.originX - 2285 / 2 - 12,
+      offsetY: profile.originY + 5890 / 2 - 8,
+    };
+    // User-confirmed Enkanomiya/Chasm calibration. Other islands remain experimental.
+    if (profile.calibration) return { mode: 'relative', ...profile.calibration };
+    // Initial hypothesis, not a calibrated cvAutoTrack-to-GameDot transform.
+    return { mode: 'relative', scale: 0.5, offsetX: profile.originX, offsetY: profile.originY };
+  }
+  function validMapping(value) {
+    return value && typeof value === 'object' &&
+      ['relative', 'native', 'reference', 'custom'].includes(value.mode) &&
+      Number.isFinite(value.scale) && value.scale >= 0.0001 && value.scale <= 100 &&
+      Number.isFinite(value.offsetX) && Math.abs(value.offsetX) <= 1000000 &&
+      Number.isFinite(value.offsetY) && Math.abs(value.offsetY) <= 1000000;
+  }
+  function mappingFor(code) {
+    try {
+      const saved = GM_getValue(`map-mapping-v1:${code}`, null);
+      if (validMapping(saved) && (saved.mode !== 'reference' || profiles[code].referenceSize)) {
+        const profile = profiles[code];
+        // Upgrade only the old uncalibrated default; explicit custom settings stay intact.
+        if (profile.calibration && saved.mode === 'relative' && saved.scale === 0.5 &&
+            saved.offsetX === profile.originX && saved.offsetY === profile.originY) {
+          return preset(profile, 'relative');
+        }
+        return { ...saved };
+      }
+    } catch { /* Defaults remain available. */ }
+    return preset(profiles[code], 'relative');
+  }
+  function toMapPosition(x, y, mapping) {
+    return [y * mapping.scale + mapping.offsetY, x * mapping.scale + mapping.offsetX];
+  }
+  function withinMap(point, profile) {
+    return point.every(v => Number.isFinite(v) && v >= 0 && v <= profile.size);
+  }
+  let activeCode = null, mapping = null, latestSample = null, projectedPosition = null;
+  let diagnosticHistory = [], lastDiagnosticPaint = 0;
+  let mapTitle, mapNotice, diagnosticOutput, mappingMode, scaleInput, offsetXInput, offsetYInput, reportText;
 
-  function toMapPosition(x, y) {
-    return [
-      origin[0] + (y + 5890) / 2 + positionOffset.northSouth,
-      origin[1] + (x - 2285) / 2 + positionOffset.eastWest,
-    ];
+  function refreshMappingControls() {
+    if (!mappingMode || !activeCode) return;
+    mappingMode.querySelector('[value=reference]').disabled = !profiles[activeCode].referenceSize;
+    mappingMode.querySelector('[value=relative]').textContent = activeCode === 'teyvat'
+      ? '티바트 기본 변환 · 기존 보정 포함'
+      : profiles[activeCode].calibration ? '기본 좌표 · 사용자 확인 보정값'
+      : '상대좌표 · 직접 보정 필요';
+    mappingMode.value = mapping.mode;
+    scaleInput.value = String(mapping.scale);
+    offsetXInput.value = String(mapping.offsetX);
+    offsetYInput.value = String(mapping.offsetY);
+    mapTitle.textContent = profiles[activeCode].name;
+    mapNotice.hidden = activeCode === 'teyvat' || Boolean(profiles[activeCode].calibration);
+  }
+  function syncRoute() {
+    const code = routeCode();
+    if (code === activeCode) return false;
+    clearMarker();
+    map = null; mapContainer = null;
+    position = null; latestSample = null; projectedPosition = null;
+    heading = cameraHeading = null; lastUpdate = 0; diagnosticHistory = [];
+    activeCode = code;
+    mapping = code ? mappingFor(code) : null;
+    if (panel) {
+      panel.hidden = !code;
+      refreshMappingControls();
+      if (diagnosticOutput) diagnosticOutput.textContent = '원본 좌표 수신 대기';
+      if (reportText) { reportText.value = ''; reportText.hidden = true; }
+    }
+    if (code) show(`${profiles[code].name} · 좌표 수신 대기`);
+    return true;
+  }
+  function redrawProjection() {
+    if (!latestSample || !mapping) return;
+    projectedPosition = toMapPosition(latestSample.x, latestSample.y, mapping);
+    position = withinMap(projectedPosition, profiles[activeCode]) ? projectedPosition : null;
+    if (!position) clearMarker();
+    renderedPosition = null;
+    lastDiagnosticPaint = 0;
+    scheduleRender();
+  }
+  function paintDiagnostics(force = false) {
+    if (!diagnosticOutput || !latestSample) return;
+    const now = Date.now();
+    if (!force && now - lastDiagnosticPaint < 250) return;
+    lastDiagnosticPaint = now;
+    const { m, x, y } = latestSample;
+    diagnosticOutput.textContent = `수신 m=${m} · x=${x.toFixed(2)}, y=${y.toFixed(2)}` +
+      (projectedPosition ? `\n표시 X=${projectedPosition[1].toFixed(2)}, Y=${projectedPosition[0].toFixed(2)}` : '');
+  }
+  function diagnosticReport() {
+    return JSON.stringify({
+      scriptVersion: '0.5.0', page: location.origin + location.pathname,
+      map: activeCode ? profiles[activeCode] : null, mapping,
+      mappingNote: activeCode === 'teyvat'
+        ? '티바트는 정식 0.4.5의 기본 변환과 보정값을 사용합니다. 사용자 설정이 있으면 우선 적용됩니다.'
+        : profiles[activeCode]?.calibration
+          ? '사용자가 확인한 배율·오프셋을 기본값으로 사용합니다. 저장된 사용자 설정이 우선합니다.'
+          : '이 맵은 직접 좌표 보정 후 사용해야 합니다.',
+      projectedPosition, latestSample, history: diagnosticHistory,
+    }, null, 2);
   }
   let map, marker, arrow, view, panel, status, connect, stop, follow;
   let socket, session, position, renderedPosition;
@@ -105,7 +218,7 @@
   }
 
   function currentMap() {
-    if (location.pathname.replace(/\/$/, '') !== route) return null;
+    if (!activeCode) return null;
     if (mapContainer?.isConnected && map) return map;
     const container = document.querySelector('.leaflet-container[role="region"]');
     if (!container) return null;
@@ -144,15 +257,21 @@
 
   function render() {
     if (!panel) return;
+    syncRoute();
     const nextMap = currentMap();
     if (nextMap !== map) {
       clearMarker();
       map = nextMap;
     }
-    panel.hidden = location.pathname.replace(/\/$/, '') !== route;
+    panel.hidden = !activeCode;
+    if (!activeCode) return;
+    paintDiagnostics();
     // Stationary characters may stop producing valid position samples.
     // Retain the last position until the connection closes or the map changes.
-    if (!position) return;
+    if (!position) {
+      if (projectedPosition) show('표시 좌표가 지도 범위 밖입니다 · 좌표 설정을 확인해 주세요');
+      return;
+    }
     const stale = Date.now() - lastUpdate > 4000 || signalState !== '정상';
     if (!map || !page.L?.divIcon) {
       show('게임닷 지도가 로드되기를 기다리는 중');
@@ -215,7 +334,7 @@
     }
     show(stale
       ? `마지막 확인 ${Math.floor((Date.now() - lastUpdate) / 1000)}초 전 · ${signalState === '정상' ? '새 신호 대기' : signalState}`
-      : '티바트 위치 추적 중');
+      : `${profiles[activeCode].name} 추적 중`);
   }
 
   function register() {
@@ -256,6 +375,7 @@
     socket = null;
     oldSocket?.close();
     position = null;
+    latestSample = projectedPosition = null;
     heading = cameraHeading = null;
     clearMarker();
     connect.disabled = false;
@@ -299,31 +419,39 @@
       return;
     }
     if (message?.event !== 'track' || !message.data) return;
+    syncRoute();
+    if (!activeCode) return;
     const { m, x, y, a, r, err } = message.data;
-    if (m != null && m !== 0) {
-      position = null;
-      heading = cameraHeading = null;
-      clearMarker();
-      show('티바트 지상 지도에서 추적할 수 있습니다');
-      return;
+    // The opened page selects the trial map. Preserve m for diagnostics only:
+    // some DLL builds report every map as m=0, and newer IDs are not documented.
+    const validMapId = Number.isInteger(m) && m >= 0;
+    if (Number.isFinite(x) && Number.isFinite(y)) {
+      const sample = { m: m ?? null, x, y, a: a ?? null, r: r ?? null,
+        err: typeof err === 'string' ? err.slice(0, 4096) : err, receivedAt: new Date().toISOString() };
+      diagnosticHistory.push(sample);
+      if (diagnosticHistory.length > 20) diagnosticHistory.shift();
+      // Record invalid samples too, without using them as trusted positions.
+      if (diagnosticOutput) diagnosticOutput.textContent = `수신 m=${m ?? '?'} · x=${x.toFixed(2)}, y=${y.toFixed(2)}`;
     }
     const blocked = errorChannels(err);
     const allBlocked = blocked.has('all');
     // Direction-only samples and partial failures must not freeze valid headings.
-    if (m === 0 && !allBlocked) {
+    if (validMapId && !allBlocked) {
       if (!blocked.has('heading') && Number.isFinite(a)) heading = ((-a % 360) + 360) % 360;
       if (!blocked.has('camera') && Number.isFinite(r)) cameraHeading = ((-r % 360) + 360) % 360;
     }
-    const validPosition = m === 0 && !allBlocked && !blocked.has('position') &&
+    const validPosition = validMapId && !allBlocked && !blocked.has('position') &&
       Number.isFinite(x) && Number.isFinite(y) && !(x === 0 && y === 0);
     if (validPosition) {
       // Preserve fractional coordinates and every small movement; no distance threshold.
-      position = toMapPosition(x, y);
+      latestSample = { m, x, y, a: a ?? null, r: r ?? null, receivedAt: new Date().toISOString() };
+      redrawProjection();
       lastUpdate = Date.now();
       signalState = '정상';
     } else {
       signalState = '앱 위치 인식 대기';
     }
+    paintDiagnostics();
     // Share one browser frame per burst while retaining the most recent measurements.
     scheduleRender();
   }
@@ -334,6 +462,8 @@
     connect.disabled = true;
     stop.disabled = false;
     show('파이지셔닝 앱 연결 중');
+    syncRoute();
+    if (!activeCode) { disconnect('지원되는 맵 페이지에서 연결해 주세요'); return; }
     if (launch) {
       const link = document.createElement('a');
       link.href = 'genshin-paisitioning://launch';
@@ -399,7 +529,7 @@
           bottom: 16px;
           z-index: 10000;
         }
-        section { width: 225px; padding: 12px; border: 1px solid #52617a;
+        section { width: 275px; padding: 12px; border: 1px solid #52617a;
           border-radius: 12px; color: #f5f7fb; background: #172234;
           font: 13px/1.4 system-ui, sans-serif; box-shadow: 0 6px 24px #0004; }
         strong, label, output { display: block; margin-bottom: 8px; }
@@ -414,9 +544,16 @@
         button { margin: 0 3px 8px 0; padding: 5px 7px; cursor: pointer; }
         button:disabled { cursor: default; }
         output { margin: 0; overflow-wrap: anywhere; }
+        details { margin:8px 0; font-size:12px; }
+        select, input[type=number] { box-sizing:border-box; width:100%; margin:3px 0 6px; }
+        small { display:block; color:#c7d3e5; margin:6px 0; }
+        #map-notice { margin:8px 0 0; color:#ffe2a3; font-size:12px; }
+        #diagnostic { white-space:pre-wrap; font-size:11px; margin:6px 0; }
+        textarea { box-sizing:border-box; width:100%; height:130px; font-size:11px; }
       </style>
       <section hidden aria-label="원신 위치 추적">
-        <header><strong>원신 위치 추적</strong><button id="toggle" type="button" aria-expanded="true" aria-controls="body" aria-label="설정 접기">∨</button></header>
+        <header><strong id="map-title">원신 위치 추적</strong><button id="toggle" type="button" aria-expanded="true" aria-controls="body" aria-label="설정 접기">∨</button></header>
+        <p id="map-notice" role="note" hidden>직접 좌표 보정 후 사용하셔야 합니다. 이후 업데이트에서 수정할 예정입니다.</p>
         <div id="body">
         <button id="connect" type="button">앱 실행 · 연결</button>
         <button id="stop" type="button" disabled>연결 해제</button>
@@ -425,6 +562,24 @@
           <input id="size" type="range" min="24" max="128" step="1" aria-label="화살표 크기"></label>
         <label class="setting">화살표 불투명도 <span id="opacity-value"></span>
           <input id="opacity" type="range" min="10" max="100" step="1" aria-label="화살표 불투명도"></label>
+        <small>현재 페이지를 기준으로 추적합니다. 게임에서도 같은 지역으로 이동해 주세요.</small>
+        <details><summary>좌표 설정 · 진단</summary>
+          <small>위치가 어긋나면 좌표 설정을 조정하거나 진단을 복사해 주세요.</small>
+          <label>좌표 방식<select id="mapping-mode">
+            <option value="relative">상대좌표 · 직접 보정 필요</option>
+            <option value="native">지도 픽셀 · 원본 좌표 그대로</option>
+            <option value="reference">기준그림 크기 환산 · 연하궁/층암</option>
+            <option value="custom">직접 입력</option>
+          </select></label>
+          <label>배율<input id="map-scale" type="number" min="0.0001" max="100" step="any"></label>
+          <label>X 오프셋<input id="offset-x" type="number" min="-1000000" max="1000000" step="any"></label>
+          <label>Y 오프셋<input id="offset-y" type="number" min="-1000000" max="1000000" step="any"></label>
+          <button id="apply-mapping" type="button">적용·저장</button>
+          <button id="reset-mapping" type="button">이 맵 초기화</button>
+          <button id="copy-diagnostic" type="button">진단 복사</button>
+          <div id="diagnostic">원본 좌표 수신 대기</div>
+          <textarea id="report" readonly hidden aria-label="좌표 진단 보고서"></textarea>
+        </details>
         <output aria-live="polite">연결 대기</output>
         </div>
       </section>`;
@@ -433,6 +588,46 @@
     connect = root.querySelector('#connect');
     stop = root.querySelector('#stop');
     follow = root.querySelector('input[type=checkbox]');
+    mapTitle = root.querySelector('#map-title');
+    mapNotice = root.querySelector('#map-notice');
+    diagnosticOutput = root.querySelector('#diagnostic');
+    mappingMode = root.querySelector('#mapping-mode');
+    scaleInput = root.querySelector('#map-scale');
+    offsetXInput = root.querySelector('#offset-x');
+    offsetYInput = root.querySelector('#offset-y');
+    reportText = root.querySelector('#report');
+    mappingMode.addEventListener('change', () => {
+      syncRoute();
+      if (!activeCode || mappingMode.value === 'custom') return;
+      mapping = preset(profiles[activeCode], mappingMode.value);
+      try { GM_setValue(`map-mapping-v1:${activeCode}`, mapping); } catch { show('좌표 설정 저장 실패'); }
+      refreshMappingControls(); redrawProjection();
+    });
+    root.querySelector('#apply-mapping').addEventListener('click', () => {
+      syncRoute();
+      if (!activeCode) return;
+      const value = { mode:'custom', scale:Number(scaleInput.value),
+        offsetX:Number(offsetXInput.value), offsetY:Number(offsetYInput.value) };
+      if (![scaleInput, offsetXInput, offsetYInput].every(input => input.value.trim()) || !validMapping(value)) {
+        show('배율·오프셋 입력 범위를 확인해 주세요'); return;
+      }
+      try { GM_setValue(`map-mapping-v1:${activeCode}`, value); }
+      catch { show('좌표 설정 저장 실패'); return; }
+      mapping = value; refreshMappingControls(); redrawProjection();
+    });
+    root.querySelector('#reset-mapping').addEventListener('click', () => {
+      syncRoute();
+      if (!activeCode) return;
+      const value = preset(profiles[activeCode], 'relative');
+      try { GM_setValue(`map-mapping-v1:${activeCode}`, value); }
+      catch { show('좌표 설정 저장 실패'); return; }
+      mapping = value; refreshMappingControls(); redrawProjection();
+    });
+    root.querySelector('#copy-diagnostic').addEventListener('click', async () => {
+      reportText.value = diagnosticReport(); reportText.hidden = false;
+      try { await navigator.clipboard.writeText(reportText.value); show('진단을 복사했습니다'); }
+      catch { reportText.focus(); reportText.select(); show('진단 내용을 선택해 복사해 주세요'); }
+    });
     const sizeControl = root.querySelector('#size');
     const opacityControl = root.querySelector('#opacity');
     const toggle = root.querySelector('#toggle');
