@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         게임닷 원신 맵스 실시간 위치
 // @namespace    gamedot-map-paisitioning-compat
-// @version      0.5.0
+// @version      0.5.1
 // @description  티바트와 6개 이공간 맵의 실시간 위치를 표시합니다. 맵별 좌표 보정과 진단을 지원합니다.
 // @match        https://gamedot.org/genshin/map/*
 // @run-at       document-start
@@ -26,10 +26,10 @@
     'teyvat': { name: '티바트 대륙', id: 21, size: 27600, originX: 19139, originY: 10204 },
     'enkanomiya': { name: '연하궁', id: 22, size: 8192, originX: 4850, originY: 2800, referenceSize: 2400, calibration: { scale: 0.5, offsetX: 3658, offsetY: 3182 } },
     'underground-mines': { name: '층암거연', id: 23, size: 8192, originX: 4850, originY: 2800, referenceSize: 1700, calibration: { scale: 0.5, offsetX: 3476.5, offsetY: 3187 } },
-    'last-months-ocean': { name: '지난날의 바다', id: 24, size: 8192, originX: 4850, originY: 2800 },
-    'ancient-sacred-mountain': { name: '태고의 신성한 산', id: 25, size: 8192, originX: 4416, originY: 3636 },
+    'last-months-ocean': { name: '지난날의 바다', id: 24, size: 8192, originX: 4850, originY: 2800, calibration: { scale: 1.278, offsetX: 3434.1, offsetY: 3143.7 } },
+    'ancient-sacred-mountain': { name: '태고의 신성한 산', id: 25, size: 8192, originX: 4416, originY: 3636, calibration: { scale: 1.278, offsetX: 2162.8, offsetY: 1790.5 } },
     'temple-of-space': { name: '공간의 신전', id: 26, size: 10240, originX: 4416, originY: 3636 },
-    'frost-moon': { name: '서리달', id: 27, size: 12800, originX: 4838, originY: 6467 },
+    'frost-moon': { name: '서리달', id: 27, size: 12800, originX: 4838, originY: 6467, calibration: { scale: 1.278, offsetX: 3425.6, offsetY: 4188.0 } },
   });
   function routeCode() {
     const match = location.pathname.match(/^\/genshin\/map\/([^/]+)\/?$/);
@@ -47,7 +47,7 @@
       offsetX: profile.originX - 2285 / 2 - 12,
       offsetY: profile.originY + 5890 / 2 - 8,
     };
-    // User-confirmed Enkanomiya/Chasm calibration. Other islands remain experimental.
+    // Apply the map-specific transform to the raw app coordinates just once.
     if (profile.calibration) return { mode: 'relative', ...profile.calibration };
     // Initial hypothesis, not a calibrated cvAutoTrack-to-GameDot transform.
     return { mode: 'relative', scale: 0.5, offsetX: profile.originX, offsetY: profile.originY };
@@ -89,7 +89,7 @@
     mappingMode.querySelector('[value=reference]').disabled = !profiles[activeCode].referenceSize;
     mappingMode.querySelector('[value=relative]').textContent = activeCode === 'teyvat'
       ? '티바트 기본 변환 · 기존 보정 포함'
-      : profiles[activeCode].calibration ? '기본 좌표 · 사용자 확인 보정값'
+      : profiles[activeCode].calibration ? '기본 좌표 · 맵별 보정값'
       : '상대좌표 · 직접 보정 필요';
     mappingMode.value = mapping.mode;
     scaleInput.value = String(mapping.scale);
@@ -136,12 +136,12 @@
   }
   function diagnosticReport() {
     return JSON.stringify({
-      scriptVersion: '0.5.0', page: location.origin + location.pathname,
+      scriptVersion: '0.5.1', page: location.origin + location.pathname,
       map: activeCode ? profiles[activeCode] : null, mapping,
       mappingNote: activeCode === 'teyvat'
         ? '티바트는 정식 0.4.5의 기본 변환과 보정값을 사용합니다. 사용자 설정이 있으면 우선 적용됩니다.'
         : profiles[activeCode]?.calibration
-          ? '사용자가 확인한 배율·오프셋을 기본값으로 사용합니다. 저장된 사용자 설정이 우선합니다.'
+          ? '맵별 배율과 오프셋을 기본값으로 사용합니다. 저장된 사용자 설정이 우선합니다.'
           : '이 맵은 직접 좌표 보정 후 사용해야 합니다.',
       projectedPosition, latestSample, history: diagnosticHistory,
     }, null, 2);
@@ -422,7 +422,7 @@
     syncRoute();
     if (!activeCode) return;
     const { m, x, y, a, r, err } = message.data;
-    // The opened page selects the trial map. Preserve m for diagnostics only:
+    // The opened page selects the map. Preserve m for diagnostics only:
     // some DLL builds report every map as m=0, and newer IDs are not documented.
     const validMapId = Number.isInteger(m) && m >= 0;
     if (Number.isFinite(x) && Number.isFinite(y)) {
